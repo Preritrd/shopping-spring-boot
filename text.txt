@@ -1,0 +1,650 @@
+package com.ecom.controller;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.security.Principal;
+import java.util.List;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.util.ObjectUtils;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.ModelAttribute;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.multipart.MultipartFile;
+
+import com.ecom.model.Category;
+import com.ecom.model.Product;
+import com.ecom.model.ProductOrder;
+import com.ecom.model.UserDtls;
+import com.ecom.service.CartService;
+import com.ecom.service.CategoryService;
+import com.ecom.service.OrderService;
+import com.ecom.service.ProductService;
+import com.ecom.service.UserService;
+import com.ecom.util.CommonUtil;
+import com.ecom.util.OrderStatus;
+
+import jakarta.servlet.http.HttpSession;
+
+@Controller
+@RequestMapping("/admin")
+public class AdminController {
+
+    private static final String DEFAULT_IMAGE = "default.jpg";
+
+    @Autowired
+    private CategoryService categoryService;
+
+    @Autowired
+    private ProductService productService;
+
+    @Autowired
+    private UserService userService;
+
+    @Autowired
+    private CartService cartService;
+
+    @Autowired
+    private OrderService orderService;
+
+    @Autowired
+    private CommonUtil commonUtil;
+
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
+    // ---------- Common Data ----------
+    @ModelAttribute
+    public void getUserDetails(Principal p, Model m) {
+        if (p != null) {
+            String email = p.getName();
+            UserDtls userDtls = userService.getUserByEmail(email);
+            if (userDtls != null) {
+                m.addAttribute("user", userDtls);
+                Integer countCart = cartService.getCountCart(userDtls.getId());
+                m.addAttribute("countCart", countCart);
+            }
+        }
+        List<Category> allActiveCategory = categoryService.getAllActiveCategory();
+        m.addAttribute("categorys", allActiveCategory);
+    }
+
+    // ---------- Dashboard ----------
+    @GetMapping("/")
+    public String index() {
+        return "admin/index";
+    }
+
+    // ---------- Category ----------
+    @GetMapping("/loadAddProduct")
+    public String loadAddProduct(Model m) {
+        List<Category> categories = categoryService.getAllCategory();
+        m.addAttribute("categories", categories);
+        return "admin/add_product";
+    }
+
+    @GetMapping("/category")
+    public String category(Model m,
+            @RequestParam(name = "pageNo", defaultValue = "0") Integer pageNo,
+            @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize) {
+
+        Page<Category> page = categoryService.getAllCategorPagination(pageNo, pageSize);
+        List<Category> categorys = page.getContent();
+
+        m.addAttribute("categorys", categorys);
+        setPaginationAttributes(m, page, pageNo, pageSize);
+        return "admin/category";
+    }
+
+    @PostMapping("/saveCategory")
+    public String saveCategory(@ModelAttribute Category category,
+            @RequestParam("file") MultipartFile file,
+            HttpSession session) throws IOException {
+
+        if (category == null || category.getName() == null || category.getName().trim().isEmpty()) {
+            session.setAttribute("errorMsg", "Invalid category data");
+            return "redirect:/admin/category";
+        }
+
+        boolean existCategory = categoryService.existCategory(category.getName());
+        if (existCategory) {
+            session.setAttribute("errorMsg", "Category Name already exists");
+            return "redirect:/admin/category";
+        }
+
+        String imageName = (file == null || file.isEmpty()) ? DEFAULT_IMAGE : file.getOriginalFilename();
+        category.setImageName(imageName);
+
+        Category saved = categoryService.saveCategory(category);
+        if (ObjectUtils.isEmpty(saved)) {
+            session.setAttribute("errorMsg", "Not saved! Internal server error");
+            return "redirect:/admin/category";
+        }
+
+        if (file != null && !file.isEmpty()) {
+            saveUploadedFile(file, "category_img");
+        }
+
+        session.setAttribute("succMsg", "Saved successfully");
+        return "redirect:/admin/category";
+    }
+
+    @GetMapping("/deleteCategory/{id}")
+    public String deleteCategory(@PathVariable int id, HttpSession session) {
+        Boolean deleted = categoryService.deleteCategory(id);
+        if (Boolean.TRUE.equals(deleted)) {
+            session.setAttribute("succMsg", "Category delete success");
+        } else {
+            session.setAttribute("errorMsg", "Something wrong on server");
+        }
+        return "redirect:/admin/category";
+    }
+
+    @GetMapping("/loadEditCategory/{id}")
+    public String loadEditCategory(@PathVariable int id, Model m) {
+        Category c = categoryService.getCategoryById(id);
+        m.addAttribute("category", c);
+        return "admin/edit_category";
+    }
+
+    @PostMapping("/updateCategory")
+    public String updateCategory(@ModelAttribute Category category,
+            @RequestParam("file") MultipartFile file,
+            HttpSession session) throws IOException {
+
+        if (category == null || category.getId() == null) {
+            session.setAttribute("errorMsg", "Invalid category");
+            return "redirect:/admin/category";
+        }
+
+        Category oldCategory = categoryService.getCategoryById(category.getId());
+        if (ObjectUtils.isEmpty(oldCategory)) {
+            session.setAttribute("errorMsg", "Category not found");
+            return "redirect:/admin/category";
+        }
+
+        String imageName = (file == null || file.isEmpty()) ? oldCategory.getImageName() : file.getOriginalFilename();
+
+        oldCategory.setName(category.getName());
+        oldCategory.setIsActive(category.getIsActive());
+        oldCategory.setImageName(imageName);
+
+        Category updated = categoryService.saveCategory(oldCategory);
+        if (ObjectUtils.isEmpty(updated)) {
+            session.setAttribute("errorMsg", "Something wrong on server");
+            return "redirect:/admin/loadEditCategory/" + category.getId();
+        }
+
+        if (file != null && !file.isEmpty()) {
+            saveUploadedFile(file, "category_img");
+        }
+
+        session.setAttribute("succMsg", "Category update success");
+        return "redirect:/admin/loadEditCategory/" + category.getId();
+    }
+
+    // ---------- Product ----------
+    @PostMapping("/saveProduct")
+    public String saveProduct(@ModelAttribute Product product,
+            @RequestParam("file") MultipartFile image,
+            HttpSession session) throws IOException {
+
+        if (product == null) {
+            session.setAttribute("errorMsg", "Invalid product data");
+            return "redirect:/admin/loadAddProduct";
+        }
+
+        String imageName = (image == null || image.isEmpty()) ? DEFAULT_IMAGE : image.getOriginalFilename();
+        product.setImage(imageName);
+
+        try {
+            if (product.getPrice() != null) {
+                product.setDiscountPrice(product.getPrice());
+            } else {
+                product.setDiscountPrice(0.0);
+            }
+        } catch (Exception e) {
+            product.setDiscountPrice(0.0);
+        }
+
+        product.setDiscount(product.getDiscount()); // keep current value (or service may change)
+
+        Product saved = productService.saveProduct(product);
+        if (ObjectUtils.isEmpty(saved)) {
+            session.setAttribute("errorMsg", "Something wrong on server");
+            return "redirect:/admin/loadAddProduct";
+        }
+
+        if (image != null && !image.isEmpty()) {
+            saveUploadedFile(image, "product_img");
+        }
+
+        session.setAttribute("succMsg", "Product Saved Success");
+        return "redirect:/admin/loadAddProduct";
+    }
+
+    @GetMapping("/products")
+    public String loadViewProduct(Model m,
+            @RequestParam(defaultValue = "") String ch,
+            @RequestParam(name = "pageNo", defaultValue = "0") Integer pageNo,
+            @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize) {
+
+        Page<Product> page;
+        if (ch != null && ch.trim().length() > 0) {
+            page = productService.searchProductPagination(pageNo, pageSize, ch.trim());
+        } else {
+            page = productService.getAllProductsPagination(pageNo, pageSize);
+        }
+
+        List<Product> products = page.getContent();
+
+        m.addAttribute("products", products);
+        m.addAttribute("productsSize", products.size());
+        setPaginationAttributes(m, page, pageNo, pageSize);
+
+        return "admin/products";
+    }
+
+    @GetMapping("/deleteProduct/{id}")
+    public String deleteProduct(@PathVariable int id, HttpSession session) {
+        Boolean deleteProduct = productService.deleteProduct(id);
+        if (Boolean.TRUE.equals(deleteProduct)) {
+            session.setAttribute("succMsg", "Product delete success");
+        } else {
+            session.setAttribute("errorMsg", "Something wrong on server");
+        }
+        return "redirect:/admin/products";
+    }
+
+    @GetMapping("/editProduct/{id}")
+    public String editProduct(@PathVariable int id, Model m) {
+        m.addAttribute("product", productService.getProductById(id));
+        m.addAttribute("categories", categoryService.getAllCategory());
+        return "admin/edit_product";
+    }
+
+    @PostMapping("/updateProduct")
+    public String updateProduct(@ModelAttribute Product product,
+            @RequestParam("file") MultipartFile image,
+            HttpSession session) throws IOException {
+
+        if (product == null) {
+            session.setAttribute("errorMsg", "Invalid product data");
+            return "redirect:/admin/products";
+        }
+
+        // Validate discount if needed (product has discount field)
+        if (product.getDiscount() < 0 || product.getDiscount() > 100) {
+            session.setAttribute("errorMsg", "Invalid Discount");
+            return "redirect:/admin/editProduct/" + (product.getId() != null ? product.getId() : "");
+        }
+
+        Product updated = productService.updateProduct(product, image);
+        if (ObjectUtils.isEmpty(updated)) {
+            session.setAttribute("errorMsg", "Something wrong on server");
+            return "redirect:/admin/editProduct/" + (product.getId() != null ? product.getId() : "");
+        }
+
+        if (image != null && !image.isEmpty()) {
+            saveUploadedFile(image, "product_img");
+        }
+
+        session.setAttribute("succMsg", "Product update success");
+        return "redirect:/admin/editProduct/" + updated.getId();
+    }
+
+    // ---------- Users ----------
+    @GetMapping("/users")
+    public String getAllUsers(Model m, @RequestParam Integer type) {
+        List<UserDtls> users;
+        if (type != null && type == 1) {
+            users = userService.getUsers("ROLE_USER");
+        } else {
+            users = userService.getUsers("ROLE_ADMIN");
+        }
+        m.addAttribute("userType", type);
+        m.addAttribute("users", users);
+        return "/admin/users";
+    }
+
+    @GetMapping("/updateSts")
+    public String updateUserAccountStatus(@RequestParam Boolean status,
+            @RequestParam Integer id,
+            @RequestParam Integer type,
+            HttpSession session) {
+        Boolean f = userService.updateAccountStatus(id, status);
+        if (Boolean.TRUE.equals(f)) {
+            session.setAttribute("succMsg", "Account Status Updated");
+        } else {
+            session.setAttribute("errorMsg", "Something wrong on server");
+        }
+        return "redirect:/admin/users?type=" + type;
+    }
+
+    // ---------- Orders ----------
+    @GetMapping("/orders")
+    public String getAllOrders(Model m,
+            @RequestParam(name = "pageNo", defaultValue = "0") Integer pageNo,
+            @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize) {
+
+        Page<ProductOrder> page = orderService.getAllOrdersPagination(pageNo, pageSize);
+        m.addAttribute("orders", page.getContent());
+        m.addAttribute("srch", false);
+        setPaginationAttributes(m, page, pageNo, pageSize);
+        return "/admin/orders";
+    }
+
+    @PostMapping("/update-order-status")
+    public String updateOrderStatus(@RequestParam Integer id,
+            @RequestParam Integer st,
+            HttpSession session) {
+
+        String status = null;
+        for (OrderStatus orderSt : OrderStatus.values()) {
+            if (orderSt.getId().equals(st)) {
+                status = orderSt.getName();
+                break;
+            }
+        }
+
+        ProductOrder updateOrder = orderService.updateOrderStatus(id, status);
+        if (!ObjectUtils.isEmpty(updateOrder)) {
+            try {
+                commonUtil.sendMailForProductOrder(updateOrder, status);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+            session.setAttribute("succMsg", "Status Updated");
+        } else {
+            session.setAttribute("errorMsg", "Status not updated");
+        }
+
+        return "redirect:/admin/orders";
+    }
+
+    @GetMapping("/search-order")
+    public String searchOrder(@RequestParam(required = false) String orderId, Model m, HttpSession session,
+            @RequestParam(name = "pageNo", defaultValue = "0") Integer pageNo,
+            @RequestParam(name = "pageSize", defaultValue = "10") Integer pageSize) {
+
+        if (orderId != null && orderId.trim().length() > 0) {
+            ProductOrder order = orderService.getOrdersByOrderId(orderId.trim());
+            if (ObjectUtils.isEmpty(order)) {
+                session.setAttribute("errorMsg", "Incorrect orderId");
+                m.addAttribute("orderDtls", null);
+            } else {
+                m.addAttribute("orderDtls", order);
+            }
+            m.addAttribute("srch", true);
+        } else {
+            Page<ProductOrder> page = orderService.getAllOrdersPagination(pageNo, pageSize);
+            m.addAttribute("orders", page.getContent());
+            setPaginationAttributes(m, page, pageNo, pageSize);
+            m.addAttribute("srch", false);
+        }
+        return "/admin/orders";
+    }
+
+    // ---------- Admin Profile ----------
+    @GetMapping("/add-admin")
+    public String loadAdminAdd() {
+        return "/admin/add_admin";
+    }
+
+    @PostMapping("/save-admin")
+    public String saveAdmin(@ModelAttribute UserDtls user,
+            @RequestParam("img") MultipartFile file,
+            HttpSession session) throws IOException {
+
+        if (user == null || user.getEmail() == null) {
+            session.setAttribute("errorMsg", "Invalid user data");
+            return "redirect:/admin/add-admin";
+        }
+
+        String imageName = (file == null || file.isEmpty()) ? DEFAULT_IMAGE : file.getOriginalFilename();
+        user.setProfileImage(imageName);
+
+        UserDtls saved = userService.saveAdmin(user);
+        if (ObjectUtils.isEmpty(saved)) {
+            session.setAttribute("errorMsg", "Something wrong on server");
+            return "redirect:/admin/add-admin";
+        }
+
+        if (file != null && !file.isEmpty()) {
+            saveUploadedFile(file, "profile_img");
+        }
+
+        session.setAttribute("succMsg", "Register successfully");
+        return "redirect:/admin/add-admin";
+    }
+
+    @GetMapping("/profile")
+    public String profile() {
+        return "/admin/profile";
+    }
+
+    @PostMapping("/update-profile")
+    public String updateProfile(@ModelAttribute UserDtls user,
+            @RequestParam("img") MultipartFile img,
+            HttpSession session) throws IOException {
+
+        UserDtls updated = userService.updateUserProfile(user, img);
+        if (ObjectUtils.isEmpty(updated)) {
+            session.setAttribute("errorMsg", "Profile not updated");
+        } else {
+            if (img != null && !img.isEmpty()) {
+                saveUploadedFile(img, "profile_img");
+            }
+            session.setAttribute("succMsg", "Profile Updated");
+        }
+        return "redirect:/admin/profile";
+    }
+
+    @PostMapping("/change-password")
+    public String changePassword(@RequestParam String newPassword,
+            @RequestParam String currentPassword,
+            Principal p,
+            HttpSession session) {
+
+        UserDtls loggedInUserDetails = commonUtil.getLoggedInUserDetails(p);
+        if (loggedInUserDetails == null) {
+            session.setAttribute("errorMsg", "User not found");
+            return "redirect:/admin/profile";
+        }
+
+        boolean matches = passwordEncoder.matches(currentPassword, loggedInUserDetails.getPassword());
+        if (!matches) {
+            session.setAttribute("errorMsg", "Current Password incorrect");
+            return "redirect:/admin/profile";
+        }
+
+        String encodePassword = passwordEncoder.encode(newPassword);
+        loggedInUserDetails.setPassword(encodePassword);
+        UserDtls updateUser = userService.updateUser(loggedInUserDetails);
+        if (ObjectUtils.isEmpty(updateUser)) {
+            session.setAttribute("errorMsg", "Password not updated !! Error in server");
+        } else {
+            session.setAttribute("succMsg", "Password Updated successfully");
+        }
+        return "redirect:/admin/profile";
+    }
+
+    // ---------- Utility helpers ----------
+    private void saveUploadedFile(MultipartFile file, String folder) throws IOException {
+        if (file == null || file.isEmpty()) {
+            return;
+        }
+        String filename = file.getOriginalFilename();
+        // Prefer writing into project resources so files are available under /static/img
+        try {
+            java.io.File saveRoot = new org.springframework.core.io.ClassPathResource("static/img").getFile();
+            Path dir = Paths.get(saveRoot.getAbsolutePath(), folder);
+            Files.createDirectories(dir);
+            Path dest = dir.resolve(filename);
+            Files.copy(file.getInputStream(), dest, StandardCopyOption.REPLACE_EXISTING);
+            return;
+        } catch (IOException ex) {
+            // fallback to a local uploads folder (useful when running from a jar or if resource dir is unavailable)
+        }
+
+        Path uploadDir = Paths.get("uploads").resolve(folder);
+        Files.createDirectories(uploadDir);
+        Path destination = uploadDir.resolve(filename);
+        Files.copy(file.getInputStream(), destination, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private <T> void setPaginationAttributes(Model m, Page<T> page, Integer pageNo, Integer pageSize) {
+        m.addAttribute("pageNo", page.getNumber());
+        m.addAttribute("pageSize", pageSize);
+        m.addAttribute("totalElements", page.getTotalElements());
+        m.addAttribute("totalPages", page.getTotalPages());
+        m.addAttribute("isFirst", page.isFirst());
+        m.addAttribute("isLast", page.isLast());
+    }
+}  fix errors, cannot find symbol
+  symbol:   method getId()
+  location: variable userDtls of type UserDtls(errors(2): 472:71-472:76), cannot find symbol
+  symbol:   method getName()
+  location: variable category of type Category(errors(3): 512:42-512:49), cannot find symbol
+  symbol:   method setImageName(String)
+  location: variable category of type Category(errors(6): 524:18-524:30), cannot find symbol
+  symbol:   method getImageName()
+  location: variable oldCategory of type Category(errors(9): 574:75-574:87) , cannot find symbol
+  symbol:   method getIsActive()
+  location: variable category of type Category(errors(11): 577:42-577:53) , cannot find symbol
+  symbol:   method getPrice()
+  location: variable product of type Product(errors(16): 609:25-609:33), cannot find symbol
+  symbol:   method setImage(String)
+  location: variable product of type Product(errors(15): 606:17-606:25) , cannot find symbol
+  symbol:   method setDiscountPrice(double)
+  location: variable product of type Product(errors(19): 615:21-615:37), cannot find symbol
+  symbol:   method getDiscount()
+  location: variable product of type Product(errors(21): 685:21-685:32) , cannot find symbol
+  symbol:   method getEmail()
+  location: variable user of type UserDtls(errors(28): 807:34-807:42, cannot find symbol
+  symbol:   method setProfileImage(String)
+  location: variable user of type UserDtls(errors(29): 813:14-813:29) , cannot find symbol
+  symbol:   method setPassword(String)
+  location: variable loggedInUserDetails of type UserDtls(errors(31): 870:29-870:40) ,  
+  
+//model/Category.java file
+package com.ecom.model;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@AllArgsConstructor
+@NoArgsConstructor
+@Getter
+@Setter
+@Entity
+public class Category {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String name;
+    private String imageName;
+    private Boolean isActive = true;
+} , 
+package com.ecom.model;
+
+import java.util.Date;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@AllArgsConstructor
+@NoArgsConstructor
+@Getter
+@Setter
+@Entity
+public class UserDtls {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String name;
+    private String mobileNumber;
+    private String email;
+    private String address;
+    private String city;
+    private String state;
+    private String pincode;
+    private String password;
+    private String profileImage;
+    private String role = "ROLE_USER";
+    private Boolean isEnable = true;
+    private Boolean accountNonLocked = true;
+    private Integer failedAttempt = 0;
+    private Date lockTime;
+    private String resetToken;
+}  , 
+//model/Product.java file
+package com.ecom.model;
+
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@AllArgsConstructor
+@NoArgsConstructor
+@Getter
+@Setter
+@Entity
+public class Product {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    @Column(length = 500, nullable = false)
+    private String title;
+
+    @Column(length = 5000)
+    private String description;
+
+    @ManyToOne
+    private Category category;
+
+    private Double price;
+    private Integer stock;
+    private String image;
+    private Integer discount;
+    private Double discountPrice;
+    private Boolean isActive = true;
+
+    public void applyDiscount() {
+        if (price != null && discount != null && discount > 0) {
+            this.discountPrice = price - (price * discount / 100);
+        } else {
+            this.discountPrice = price;
+        }
+    }
+}  take all three files fix the issues
